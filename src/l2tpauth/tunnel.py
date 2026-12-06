@@ -9,8 +9,8 @@ ERROR = "invalid l2tp packet"
 STAGES = ("parse", "tunnel", "session", "challenge", "audit")
 AVP_TYPES = (2, 4, 60, 61, 62, 63, 64)
 MESSAGE_TYPES = ("SCCRQ", "SCCRP", "ICRQ", "ICRP", "CDN")
-BEARERS = ("digital", "analog", "isdn")
-REQUIRED_ICRQ = (4, 61)
+BEARERS = ("digital", "analog")
+REQUIRED_ICRQ = (4, 60, 61)
 AVP_KEYS = ("mandatory", "hidden", "vendor", "type", "value")
 PACKET_KEYS = ("flags", "version", "length", "tunnel_id", "session_id", "avps")
 MAX_AVPS = 16
@@ -71,6 +71,8 @@ def _avp(raw):
     if kind not in AVP_TYPES:
         _fail()
     value = _text(raw["value"], PLAIN)
+    if hidden and vendor == 0:
+        _fail()
     if kind == 2 and value not in MESSAGE_TYPES:
         _fail()
     if kind == 4 and DIGITS.match(value) is None:
@@ -95,11 +97,11 @@ def _avp(raw):
 def parse_packet(packet):
     """Validate the L2TP packet, AVP order, AVP uniqueness and AVP values."""
     _mapping(packet, PACKET_KEYS)
-    if packet["version"] not in (1, 2):
+    if packet["version"] != 2:
         _fail()
     flags = _int(packet["flags"], 0, 7)
-    length = _int(packet["length"], 1, 65535)
-    tunnel_id = _int(packet["tunnel_id"], 1, 65536)
+    length = _int(packet["length"], 1, 4096)
+    tunnel_id = _int(packet["tunnel_id"], 1, 65535)
     session_id = _int(packet["session_id"], 1, 65535)
     avps = [_avp(item) for item in _items(packet["avps"], 1, MAX_AVPS)]
     optional_seen = False
@@ -107,7 +109,11 @@ def parse_packet(packet):
     for item in avps:
         if not item["mandatory"]:
             optional_seen = True
+        elif optional_seen:
+            _fail()
         key = (item["vendor"], item["type"])
+        if key in seen:
+            _fail()
         seen.add(key)
     fields = {}
     for item in avps:
@@ -160,7 +166,10 @@ def bind_tunnel(parsed, tunnels):
         return _rejected("tunnel", "tunnel_closed")
     if not isinstance(tunnel["sessions"], dict):
         _fail()
-    if packet["message_type"] != "ICRQ":
+    if packet["message_type"] == "ICRQ":
+        if packet["session_id"] in tunnel["sessions"]:
+            return _rejected("tunnel", "session_conflict")
+    else:
         if packet["session_id"] not in tunnel["sessions"]:
             return _rejected("tunnel", "session_unknown")
     return {
@@ -215,7 +224,7 @@ def verify_challenge(challenging, secret):
     if 63 not in fields or 64 not in fields:
         return _rejected("challenge", "missing_avp")
     expected = hashlib.sha256(f"{fields[63]}|{text}".encode("utf-8")).hexdigest()
-    if len(fields[64]) != 64:
+    if fields[64] != expected:
         return _rejected("challenge", "bad_response")
     state = dict(challenging)
     state["state"] = "verified"
